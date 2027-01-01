@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 env:
-  KERNEL_VERSION: "6.6.60"
+  KERNEL_VERSION: "7.3.11"
   BUSYBOX_VERSION: "1.36.1"
 
 jobs:
