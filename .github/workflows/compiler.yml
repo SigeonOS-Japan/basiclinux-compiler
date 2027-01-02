@@ -135,6 +135,8 @@ jobs:
             "$KDIR/init/version-timestamp.c"
           sed -i 's/UTS_RELEASE " (" LINUX_COMPILE_BY "@" LINUX_COMPILE_HOST ") "/UTS_RELEASE " "/' \
             "$KDIR/arch/x86/boot/version.c"
+          sed -i '/^static const char build_str\[\]/{N;s/.*/static const char build_str[] = UTS_RELEASE " " UTS_VERSION;/}' \
+            "$KDIR/arch/x86/boot/compressed/kaslr.c"
 
           # Fixed build number and date; no compiler ident strings
           export KBUILD_BUILD_VERSION=1
