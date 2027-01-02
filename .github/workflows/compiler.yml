@@ -9,6 +9,7 @@ on:
 env:
   KERNEL_VERSION: "7.3.11"
   BUSYBOX_VERSION: "1.36.1"
+  GRUB_VERSION: "2.14"
 
 jobs:
   build:
@@ -28,14 +29,46 @@ jobs:
           sudo apt-get install -y \
             build-essential bc bison flex libssl-dev libelf-dev \
             libncurses-dev cpio xz-utils curl \
-            grub-pc-bin grub-common xorriso mtools
-          gcc --version | head -n 1
+            gawk python3 xorriso mtools unifont libfreetype-dev pkg-config
 
       - name: Cache downloaded sources
         uses: actions/cache@v4
         with:
           path: src/*.tar.*
-          key: sources-${{ env.KERNEL_VERSION }}-${{ env.BUSYBOX_VERSION }}
+          key: sources-${{ env.KERNEL_VERSION }}-${{ env.BUSYBOX_VERSION }}-${{ env.GRUB_VERSION }}
+
+      - name: Build GRUB from upstream source (BIOS + UEFI)
+        run: |
+          set -euo pipefail
+          SRC="$(pwd)/src"
+          PREFIX="$(pwd)/grub-install"
+          mkdir -p "$SRC"
+          TAR="grub-$GRUB_VERSION.tar.xz"
+          [ -f "$SRC/$TAR" ] || curl -fL -o "$SRC/$TAR" "https://ftp.gnu.org/gnu/grub/$TAR"
+          rm -rf "$SRC/grub-$GRUB_VERSION" "$PREFIX"
+          tar -xf "$SRC/$TAR" -C "$SRC"
+          cd "$SRC/grub-$GRUB_VERSION"
+
+          # Menu header: "GNU GRUB" with no version number
+          sed -i 's/_("GNU GRUB  version %s"), PACKAGE_VERSION/"GNU GRUB"/' grub-core/normal/main.c
+          # Fixed date instead of build time (ISO dates and /.disk/*.uuid name)
+          sed -i 's/tim = time (NULL);/tim = 0;/' util/grub-mkrescue.c
+
+          for platform in pc efi; do
+            mkdir "build-$platform"
+            cd "build-$platform"
+            ../configure --prefix="$PREFIX" --target=x86_64 --with-platform="$platform" \
+              --disable-werror TARGET_CFLAGS="-Os -fno-ident"
+            make -j"$(nproc)"
+            make install
+            cd ..
+          done
+
+          # modinfo.sh is copied into the ISO and records the compiler (Ubuntu) and build flags
+          sed -i '/^# Build environment/,$d' "$PREFIX"/lib/grub/*/modinfo.sh
+          # efiemu objects keep the compiler name in their .comment section
+          for f in "$PREFIX"/lib/grub/i386-pc/efiemu*.o; do objcopy -R .comment "$f"; done
+          if grep -ral "Ubuntu" "$PREFIX/lib/grub"; then echo "Ubuntu string left in GRUB files"; exit 1; fi
 
       - name: Build Linux ISO
         run: |
@@ -60,34 +93,18 @@ jobs:
           [ -f "$SRC/$BUSYBOX_TAR" ] || curl -fL -o "$SRC/$BUSYBOX_TAR" \
             "https://busybox.net/downloads/$BUSYBOX_TAR"
 
-          # ---------- 2. Build the kernel ----------
-          [ -d "$SRC/linux-$KERNEL_VERSION" ] || tar -xf "$SRC/$KERNEL_TAR" -C "$SRC"
-          KDIR="$SRC/linux-$KERNEL_VERSION"
-          make -C "$KDIR" defconfig
-          "$KDIR/scripts/config" --file "$KDIR/.config" \
-            -e FB -e DRM_FBDEV_EMULATION -e FRAMEBUFFER_CONSOLE \
-            -e LOGO -e LOGO_LINUX_CLUT224
-          make -C "$KDIR" olddefconfig
-
-          if ! make -C "$KDIR" KBUILD_BUILD_USER="" KBUILD_BUILD_HOST="" -j"$JOBS" bzImage; then
-            echo "=== parallel build failed, retrying single-threaded to show the real error ==="
-            df -h /
-            free -m
-            make -C "$KDIR" KBUILD_BUILD_USER="" KBUILD_BUILD_HOST="" -j1 bzImage 2>&1 | tail -n 60
-            exit 1
-          fi
-          cp "$KDIR/arch/x86/boot/bzImage" "$OUT/vmlinuz"
-
-          # ---------- 3. Build a static BusyBox ----------
+          # ---------- 2. Build a static BusyBox ----------
           [ -d "$SRC/busybox-$BUSYBOX_VERSION" ] || tar -xf "$SRC/$BUSYBOX_TAR" -C "$SRC"
           BB="$SRC/busybox-$BUSYBOX_VERSION"
+          export KCONFIG_NOTIMESTAMP=1   # no build date in the BusyBox banner
           make -C "$BB" defconfig
           sed -i 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' "$BB/.config"
           sed -i 's/^CONFIG_TC=y/# CONFIG_TC is not set/' "$BB/.config"
           make -C "$BB" -j"$JOBS"
           make -C "$BB" CONFIG_PREFIX="$ROOTFS" install
+          strip --strip-all -R .comment -R .note.gnu.build-id "$ROOTFS/bin/busybox"
 
-          # ---------- 4. Assemble the initramfs ----------
+          # ---------- 3. Assemble the initramfs ----------
           mkdir -p "$ROOTFS"/{proc,sys,dev,etc,tmp,root}
           cat > "$ROOTFS/init" <<'EOF'
           #!/bin/sh
@@ -101,9 +118,54 @@ jobs:
           EOF
           chmod +x "$ROOTFS/init"
 
-          (cd "$ROOTFS" && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -9) > "$OUT/initramfs.cpio.gz"
+          # Reset file dates and owner so the runner's user ID and build time are not stored
+          find "$ROOTFS" -exec touch -h -d @0 {} +
+          (cd "$ROOTFS" && find . -print0 | LC_ALL=C sort -z \
+            | cpio --null -o -H newc --owner=0:0 2>/dev/null | gzip -9n) > "$OUT/initramfs.cpio.gz"
 
-          # ---------- 5. Build the ISO ----------
+          # ---------- 4. Build the kernel  ----------
+          [ -d "$SRC/linux-$KERNEL_VERSION" ] || tar -xf "$SRC/$KERNEL_TAR" -C "$SRC"
+          KDIR="$SRC/linux-$KERNEL_VERSION"
+
+          # Remove user@host and compiler/linker (Ubuntu) text from the version banners.
+          # (Empty KBUILD_BUILD_USER/HOST are ignored by the kernel, so patch the source.)
+          sed -i -e '/" (" LINUX_COMPILE_BY "@" LINUX_COMPILE_HOST ")"/d' \
+                 -e 's/" (" LINUX_COMPILER ") %s/" %s/' "$KDIR/init/version.c"
+          sed -i '/"Linux version " UTS_RELEASE/{N;s/.*/\t"Linux version " UTS_RELEASE " " UTS_VERSION "\\n";/}' \
+            "$KDIR/init/version-timestamp.c"
+          sed -i 's/UTS_RELEASE " (" LINUX_COMPILE_BY "@" LINUX_COMPILE_HOST ") "/UTS_RELEASE " "/' \
+            "$KDIR/arch/x86/boot/version.c"
+
+          # Fixed build number and date; no compiler ident strings
+          export KBUILD_BUILD_VERSION=1
+          export KBUILD_BUILD_TIMESTAMP="Thu Jan  1 00:00:00 UTC 1970"
+          export KCFLAGS=-fno-ident
+
+          make -C "$KDIR" defconfig
+          "$KDIR/scripts/config" --file "$KDIR/.config" \
+            -e FB -e DRM_FBDEV_EMULATION -e FRAMEBUFFER_CONSOLE \
+            -e LOGO -e LOGO_LINUX_CLUT224 \
+            -e EFI -e EFI_STUB -e FB_EFI -e SYSFB_SIMPLEFB -e DRM_SIMPLEDRM
+          make -C "$KDIR" olddefconfig
+
+          if ! make -C "$KDIR" -j"$JOBS" bzImage; then
+            echo "=== parallel build failed, retrying single-threaded to show the real error ==="
+            df -h /
+            free -m
+            make -C "$KDIR" -j1 bzImage 2>&1 | tail -n 60
+            exit 1
+          fi
+          cp "$KDIR/arch/x86/boot/bzImage" "$OUT/vmlinuz"
+
+          # ---------- Check for leftover build metadata ----------
+          for f in "$KDIR/arch/x86/boot/compressed/vmlinux.bin" "$OUT/vmlinuz" "$ROOTFS/bin/busybox"; do
+            if grep -aoE "\(Ubuntu [^)]*\)|Ubuntu GLIBC[^)]*|runner@[A-Za-z0-9-]+|@$(uname -n)" "$f"; then
+              echo "Build metadata still present in $f"
+              exit 1
+            fi
+          done
+
+          # ---------- 5. Build the ISO (GRUB: BIOS + UEFI) ----------
           mkdir -p "$ISODIR/boot/grub"
           cp "$OUT/vmlinuz" "$ISODIR/boot/vmlinuz"
           cp "$OUT/initramfs.cpio.gz" "$ISODIR/boot/initramfs.cpio.gz"
@@ -116,7 +178,10 @@ jobs:
           }
           EOF
 
-          grub-mkrescue -o "$OUT/linux.iso" "$ISODIR"
+          # Use only our own GRUB build, with empty ISO ID fields
+          "$ROOT/grub-install/bin/grub-mkrescue" -o "$OUT/linux.iso" "$ISODIR" -- \
+            -volid LINUX -publisher "" -application_id "" -preparer_id "" -system_id "" \
+            -volume_date all_file_dates =0
           ls -lh "$OUT/linux.iso"
 
       - name: Upload ISO
